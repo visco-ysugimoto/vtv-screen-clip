@@ -6,5 +6,6 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-rem 最小化して常駐する。タスクバーの「VTV画像クリップ」を閉じると終了する。
-start "VTV画像クリップ" /MIN python "%~dp0clip_image.py" %*
+rem この窓を開いたままにする。閉じるとショートカットは止まります。
+python "%~dp0clip_image.py" %*
+if errorlevel 1 pause
