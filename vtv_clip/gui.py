@@ -136,9 +136,11 @@ class VtvClipApp:
                 msg = f"切り抜きました: {result.image.size[0]} x {result.image.size[1]} px（クリップボード）"
                 self.root.after(0, lambda: self._after_clip_success(msg))
             except LookupError as error:
-                self.root.after(0, lambda: self._after_clip_fail(str(error)))
+                message = str(error)
+                self.root.after(0, lambda message=message: self._after_clip_fail(message))
             except OSError as error:
-                self.root.after(0, lambda: self._after_clip_fail(str(error)))
+                message = str(error)
+                self.root.after(0, lambda message=message: self._after_clip_fail(message))
             finally:
                 self.root.after(0, lambda: setattr(self, "_screen_clip_busy", False))
 
