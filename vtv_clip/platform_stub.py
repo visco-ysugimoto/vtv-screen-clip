@@ -34,7 +34,7 @@ def parse_hotkey(text: str) -> tuple[int, int]:
 
 
 class HotkeyRegistration:
-    def __init__(self, hwnd: int, hotkey: str, on_trigger) -> None:
+    def __init__(self, hotkey: str, on_trigger) -> None:
         self._on_trigger = on_trigger
 
     def register(self) -> bool:
@@ -42,6 +42,3 @@ class HotkeyRegistration:
 
     def unregister(self) -> None:
         pass
-
-    def poll(self, tk_root) -> None:
-        tk_root.after(1000, lambda: self.poll(tk_root))

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import io
+import threading
 import time
 from ctypes import wintypes
 
@@ -181,17 +182,21 @@ def parse_hotkey(text: str) -> tuple[int, int]:
 
 
 class HotkeyRegistration:
-    """Tk ウィンドウの HWND にホットキーを登録し、メインスレッドでポーリングする。"""
+    """別スレッドで RegisterHotKey(None) + GetMessage を回し、WM_HOTKEY を受ける。
+
+    Tk の mainloop と同じ UI スレッドで PeekMessage すると WM_HOTKEY を取りこぼすため、
+    従来のコンソール常駐と同様に専用スレッドでメッセージループを回す。
+    """
 
     WM_HOTKEY = 0x0312
+    WM_QUIT = 0x0012
     HOTKEY_ID = 1
 
-    def __init__(self, hwnd: int, hotkey: str, on_trigger) -> None:
-        self._hwnd = hwnd
+    def __init__(self, hotkey: str, on_trigger) -> None:
         self._on_trigger = on_trigger
         self._modifiers, self._key = parse_hotkey(hotkey)
-        self._registered = False
         self._user32 = ctypes.windll.user32
+        self._kernel32 = ctypes.windll.kernel32
         self._user32.RegisterHotKey.argtypes = [
             wintypes.HWND,
             ctypes.c_int,
@@ -199,29 +204,62 @@ class HotkeyRegistration:
             wintypes.UINT,
         ]
         self._user32.RegisterHotKey.restype = wintypes.BOOL
-        self._msg = wintypes.MSG()
+        self._user32.GetMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG),
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.UINT,
+        ]
+        self._user32.GetMessageW.restype = ctypes.c_int
+        self._user32.PostThreadMessageW.argtypes = [
+            wintypes.DWORD,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        self._user32.PostThreadMessageW.restype = wintypes.BOOL
+        self._thread: threading.Thread | None = None
+        self._thread_id: int | None = None
+        self._registered = False
+        self._ready = threading.Event()
+        self._register_ok = False
 
     def register(self) -> bool:
-        ok = self._user32.RegisterHotKey(
-            self._hwnd, self.HOTKEY_ID, self._modifiers, self._key
+        self._thread = threading.Thread(
+            target=self._message_loop,
+            name="vtv-hotkey",
+            daemon=True,
         )
-        self._registered = bool(ok)
-        return self._registered
+        self._thread.start()
+        self._ready.wait(timeout=2.0)
+        return self._register_ok
 
     def unregister(self) -> None:
-        if self._registered:
-            self._user32.UnregisterHotKey(self._hwnd, self.HOTKEY_ID)
-            self._registered = False
+        if self._thread_id is not None:
+            self._user32.PostThreadMessageW(self._thread_id, self.WM_QUIT, 0, 0)
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        self._thread_id = None
+        self._registered = False
 
-    def poll(self, tk_root) -> None:
-        """Tk の after から呼ぶ。"""
-        PM_REMOVE = 0x0001
-        while self._user32.PeekMessageW(
-            ctypes.byref(self._msg), None, 0, 0, PM_REMOVE
-        ):
-            if self._msg.message == self.WM_HOTKEY and self._msg.wParam == self.HOTKEY_ID:
-                self._on_trigger()
-            else:
-                self._user32.TranslateMessage(ctypes.byref(self._msg))
-                self._user32.DispatchMessageW(ctypes.byref(self._msg))
-        tk_root.after(50, lambda: self.poll(tk_root))
+    def _message_loop(self) -> None:
+        self._thread_id = self._kernel32.GetCurrentThreadId()
+        if not self._user32.RegisterHotKey(None, self.HOTKEY_ID, self._modifiers, self._key):
+            self._register_ok = False
+            self._ready.set()
+            return
+        self._register_ok = True
+        self._registered = True
+        self._ready.set()
+        message = wintypes.MSG()
+        try:
+            while self._user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
+                if message.message == self.WM_HOTKEY:
+                    self._on_trigger()
+                self._user32.TranslateMessage(ctypes.byref(message))
+                self._user32.DispatchMessageW(ctypes.byref(message))
+        finally:
+            if self._registered:
+                self._user32.UnregisterHotKey(None, self.HOTKEY_ID)
+                self._registered = False

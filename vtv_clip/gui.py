@@ -30,6 +30,7 @@ class VtvClipApp:
         self.store = HistoryStore()
         self._thumb_refs: list[ImageTk.PhotoImage] = []
         self._selected_id: str | None = None
+        self._screen_clip_busy = False
 
         self.root = tk.Tk()
         self.root.title("VTV画像クリップ")
@@ -103,19 +104,16 @@ class VtvClipApp:
         if sys.platform != "win32":
             self.status.set("この環境ではホットキーは無効です。ボタンまたはファイル入力を使ってください。")
             return
-        hwnd = self.root.winfo_id()
-        self._hotkey = HotkeyRegistration(hwnd, self.hotkey, self._on_hotkey_trigger)
+        def on_hotkey() -> None:
+            self.root.after(0, self._on_screen_clip)
+
+        self._hotkey = HotkeyRegistration(self.hotkey, on_hotkey)
         if not self._hotkey.register():
             messagebox.showwarning(
                 "ショートカット",
                 f"ショートカット {self.hotkey} を登録できません。"
                 "他のソフトが使用中の可能性があります。hotkey.txt のキーを変えて再起動してください。",
             )
-        else:
-            self._hotkey.poll(self.root)
-
-    def _on_hotkey_trigger(self) -> None:
-        self.root.after(0, self._on_screen_clip)
 
     def _on_close(self) -> None:
         if self._hotkey:
@@ -126,6 +124,9 @@ class VtvClipApp:
         self.status.set(text)
 
     def _on_screen_clip(self) -> None:
+        if self._screen_clip_busy:
+            return
+        self._screen_clip_busy = True
         self._set_status("画面を切り抜いています…")
         self.root.update_idletasks()
 
@@ -138,6 +139,8 @@ class VtvClipApp:
                 self.root.after(0, lambda: self._after_clip_fail(str(error)))
             except OSError as error:
                 self.root.after(0, lambda: self._after_clip_fail(str(error)))
+            finally:
+                self.root.after(0, lambda: setattr(self, "_screen_clip_busy", False))
 
         threading.Thread(target=work, daemon=True).start()
 
