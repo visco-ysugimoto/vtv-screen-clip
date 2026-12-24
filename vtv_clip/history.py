@@ -82,6 +82,12 @@ class HistoryStore:
     def entry_path(self, entry: HistoryEntry) -> Path:
         return entry.path_in(self.root)
 
+    def clear(self) -> None:
+        """保存画像と index を空にする。フォルダ自体は残す。"""
+        for path in self.root.glob("*.png"):
+            path.unlink()
+        self._write_index([])
+
     def delete_entry(self, entry_id: str) -> None:
         data = json.loads(self.index_path.read_text(encoding="utf-8"))
         kept = []

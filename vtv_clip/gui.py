@@ -38,7 +38,8 @@ class VtvClipApp:
 
         self.root = tk.Tk()
         self.root.title("VTV画像クリップ")
-        self.root.minsize(720, 520)
+        self.root.geometry("1040x680")
+        self.root.minsize(960, 600)
         self._build_ui()
         self._hotkey: HotkeyRegistration | None = None
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -46,62 +47,112 @@ class VtvClipApp:
         self._setup_hotkey()
 
     def _build_ui(self) -> None:
-        toolbar = ttk.Frame(self.root, padding=8)
+        style = ttk.Style(self.root)
+        if "vista" in style.theme_names():
+            style.theme_use("vista")
+        style.configure("Toolbar.TLabelframe", padding=8)
+        style.configure("Toolbar.TLabelframe.Label", font=("Yu Gothic UI", 9))
+        style.configure("Pane.TLabelframe.Label", font=("Yu Gothic UI", 10, "bold"))
+        style.configure("Status.TLabel", padding=(12, 6))
+        style.configure("Hint.TLabel", foreground="#555555")
+
+        toolbar = ttk.Frame(self.root, padding=(12, 10, 12, 4))
         toolbar.pack(fill=tk.X)
 
-        ttk.Button(toolbar, text="画面から切り抜く", command=self._on_screen_clip).pack(
-            side=tk.LEFT, padx=(0, 6)
-        )
-        ttk.Button(toolbar, text="画像ファイルを開く…", command=self._on_open_file).pack(
-            side=tk.LEFT, padx=(0, 6)
-        )
-        ttk.Button(toolbar, text="フォルダを一括処理…", command=self._on_folder_batch).pack(
-            side=tk.LEFT, padx=(0, 6)
-        )
-        ttk.Button(toolbar, text="選択をクリップボードへ", command=self._on_copy_selected).pack(
-            side=tk.LEFT, padx=(0, 6)
-        )
-        ttk.Button(toolbar, text="履歴を更新", command=self.refresh_history).pack(side=tk.LEFT)
+        clip_group = ttk.LabelFrame(toolbar, text="切り抜き", style="Toolbar.TLabelframe")
+        clip_group.pack(side=tk.LEFT, fill=tk.Y)
+        self._toolbar_buttons: list[ttk.Button] = []
+        for text, command in (
+            ("画面から切り抜く", self._on_screen_clip),
+            ("画像ファイルを開く…", self._on_open_file),
+            ("フォルダを一括処理…", self._on_folder_batch),
+        ):
+            button = ttk.Button(clip_group, text=text, command=command)
+            button.pack(side=tk.LEFT, padx=(0, 8))
+            self._toolbar_buttons.append(button)
+
+        history_group = ttk.LabelFrame(toolbar, text="履歴", style="Toolbar.TLabelframe")
+        history_group.pack(side=tk.LEFT, fill=tk.Y, padx=(12, 0))
+        for text, command in (
+            ("選択をクリップボードへ", self._on_copy_selected),
+            ("履歴を更新", self.refresh_history),
+            ("履歴をクリア…", self._on_clear_history),
+        ):
+            button = ttk.Button(history_group, text=text, command=command)
+            button.pack(side=tk.LEFT, padx=(0, 8))
+            self._toolbar_buttons.append(button)
 
         hotkey_label = ttk.Label(
-            toolbar,
-            text=f"ショートカット: {self.hotkey}  （hotkey.txt で変更）",
+            self.root,
+            text=f"ショートカット: {self.hotkey}　　hotkey.txt で変更できます",
+            style="Hint.TLabel",
+            padding=(14, 0, 12, 6),
         )
-        hotkey_label.pack(side=tk.RIGHT)
+        hotkey_label.pack(fill=tk.X)
 
         self.status = tk.StringVar(value="準備完了")
-        self.status_bar = ttk.Label(self.root, textvariable=self.status, anchor=tk.W, padding=(8, 4))
+        self.status_bar = ttk.Label(
+            self.root, textvariable=self.status, anchor=tk.W, style="Status.TLabel"
+        )
         self.status_bar.pack(fill=tk.X, side=tk.BOTTOM)
 
         paned = ttk.Panedwindow(self.root, orient=tk.HORIZONTAL)
-        paned.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+        paned.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 10))
 
-        history_frame = ttk.LabelFrame(paned, text="切り抜き履歴（新しい順）", padding=4)
-        preview_frame = ttk.LabelFrame(paned, text="プレビュー", padding=8)
-        paned.add(history_frame, weight=2)
-        paned.add(preview_frame, weight=1)
+        self.history_frame = ttk.LabelFrame(
+            paned, text="切り抜き履歴（新しい順）", style="Pane.TLabelframe", padding=8
+        )
+        preview_frame = ttk.LabelFrame(
+            paned, text="プレビュー", style="Pane.TLabelframe", padding=10
+        )
+        paned.add(self.history_frame, weight=3)
+        paned.add(preview_frame, weight=2)
 
-        canvas_wrap = ttk.Frame(history_frame)
+        ttk.Label(
+            self.history_frame,
+            text="項目を選ぶと、右のプレビューに表示します。",
+            style="Hint.TLabel",
+        ).pack(anchor=tk.W, pady=(0, 6))
+
+        canvas_wrap = ttk.Frame(self.history_frame)
         canvas_wrap.pack(fill=tk.BOTH, expand=True)
-        self.history_canvas = tk.Canvas(canvas_wrap, highlightthickness=0)
+        self.history_canvas = tk.Canvas(canvas_wrap, highlightthickness=0, background="#f7f7f7")
         scrollbar = ttk.Scrollbar(canvas_wrap, orient=tk.VERTICAL, command=self.history_canvas.yview)
         self.history_inner = ttk.Frame(self.history_canvas)
         self.history_inner.bind(
             "<Configure>",
             lambda _e: self.history_canvas.configure(scrollregion=self.history_canvas.bbox("all")),
         )
-        self.history_canvas.create_window((0, 0), window=self.history_inner, anchor=tk.NW)
+        self._history_window = self.history_canvas.create_window(
+            (0, 0), window=self.history_inner, anchor=tk.NW
+        )
+        self.history_canvas.bind(
+            "<Configure>",
+            lambda event: self.history_canvas.itemconfigure(
+                self._history_window, width=event.width
+            ),
+        )
         self.history_canvas.configure(yscrollcommand=scrollbar.set)
         self.history_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
 
-        self.preview_label = ttk.Label(preview_frame, text="履歴の画像を選択してください")
+        self.preview_label = ttk.Label(
+            preview_frame,
+            text="左の一覧から画像を選ぶと、ここに表示します。",
+            anchor=tk.CENTER,
+            justify=tk.CENTER,
+            wraplength=280,
+        )
         self.preview_label.pack(fill=tk.BOTH, expand=True)
-        self.preview_meta = ttk.Label(preview_frame, text="")
-        self.preview_meta.pack(fill=tk.X, pady=(8, 0))
+        self.preview_label.bind(
+            "<Configure>",
+            lambda event: self.preview_label.configure(wraplength=max(160, event.width - 16)),
+        )
+        self.preview_meta = ttk.Label(preview_frame, text="", justify=tk.LEFT)
+        self.preview_meta.pack(fill=tk.X, pady=(10, 0))
 
         self.progress = ttk.Progressbar(self.root, mode="determinate")
-        self.progress.pack(fill=tk.X, padx=8, pady=(0, 4))
+        self.progress.pack(fill=tk.X, padx=12, pady=(0, 6))
         self.progress.pack_forget()
 
     def _setup_hotkey(self) -> None:
@@ -316,13 +367,55 @@ class VtvClipApp:
         live_ids = {e.id for e in self.store.list_entries()}
         self._thumb_cache = {k: v for k, v in self._thumb_cache.items() if k in live_ids}
         entries = self.store.list_entries()
+        self.history_frame.configure(text=f"切り抜き履歴（新しい順・{len(entries)} 件）")
         if not entries:
-            ttk.Label(self.history_inner, text="まだ履歴がありません。").pack(anchor=tk.W, padx=4, pady=4)
+            self._selected_id = None
+            self._show_empty_preview()
+            ttk.Label(self.history_inner, text="まだ履歴がありません。").pack(
+                anchor=tk.W, padx=8, pady=10
+            )
             return
         for row, entry in enumerate(entries):
             self._add_history_row(entry, row)
         if self._selected_id:
             self._select_entry_by_id(self._selected_id)
+
+    def _show_empty_preview(self) -> None:
+        self.preview_label.configure(
+            image="",
+            text="左の一覧から画像を選ぶと、ここに表示します。",
+        )
+        self.preview_meta.configure(text="")
+
+    def _on_clear_history(self) -> None:
+        if self._screen_clip_busy:
+            messagebox.showinfo("履歴をクリア", "切り抜きの処理中は履歴を消せません。")
+            return
+        entries = self.store.list_entries()
+        saved_images = list(self.store.root.glob("*.png"))
+        if not entries and not saved_images:
+            messagebox.showinfo("履歴をクリア", "削除する履歴はありません。")
+            return
+        confirmed = messagebox.askyesno(
+            "履歴をクリア",
+            "保存した履歴をすべて削除します。\n\n"
+            "一覧と clip_history 内の画像は消え、元に戻せません。\n"
+            "削除してよろしいですか？",
+            icon=messagebox.WARNING,
+            default=messagebox.NO,
+        )
+        if not confirmed:
+            self._set_status("履歴の削除をやめました。")
+            return
+        try:
+            self.store.clear()
+        except OSError as error:
+            messagebox.showerror("履歴をクリア", str(error))
+            return
+        self._selected_id = None
+        self._thumb_cache.clear()
+        self.refresh_history()
+        self._set_status("履歴をすべて削除しました。")
 
     def _prepend_history_entry(
         self,
@@ -336,6 +429,8 @@ class VtvClipApp:
                 continue
             child.grid(row=int(info["row"]) + 1)
         self._add_history_row(entry, 0, source_image=source_image)
+        count = len(self.store.list_entries())
+        self.history_frame.configure(text=f"切り抜き履歴（新しい順・{count} 件）")
         self._select_entry(entry, source_image=source_image)
 
     def _thumb_photo(
@@ -366,9 +461,10 @@ class VtvClipApp:
         *,
         source_image: Image.Image | None = None,
     ) -> None:
-        frame = ttk.Frame(self.history_inner, padding=4)
+        frame = ttk.Frame(self.history_inner, padding=(6, 6))
         frame._history_id = entry.id
-        frame.grid(row=row, column=0, sticky=tk.EW, pady=2)
+        frame.grid(row=row, column=0, sticky=tk.EW, pady=3)
+        self.history_inner.columnconfigure(0, weight=1)
         thumb = self._thumb_photo(entry, source_image=source_image)
         if thumb is None:
             ttk.Label(frame, text=entry.filename).pack(side=tk.LEFT)
@@ -380,10 +476,10 @@ class VtvClipApp:
         )
         btn.pack(side=tk.LEFT)
         created = entry.created_at.replace("T", " ").split("+")[0][:19]
-        meta = f"{created}  {entry.width}×{entry.height}  {entry.source}"
-        ttk.Label(frame, text=meta, wraplength=360).pack(side=tk.LEFT, padx=8)
+        meta = f"{created}\n{entry.width}×{entry.height} px\n{entry.source}"
+        ttk.Label(frame, text=meta, justify=tk.LEFT).pack(side=tk.LEFT, padx=10)
         ttk.Button(frame, text="コピー", command=lambda e=entry: self._copy_entry(e)).pack(
-            side=tk.RIGHT
+            side=tk.RIGHT, padx=(8, 0)
         )
 
     def _select_entry(
@@ -407,7 +503,11 @@ class VtvClipApp:
         self.preview_label.configure(image=photo, text="")
         created = entry.created_at.replace("T", " ").split("+")[0][:19]
         self.preview_meta.configure(
-            text=f"{entry.filename}\n{created}\n{entry.width}×{entry.height}\n{entry.source}"
+            text=(
+                f"{entry.width}×{entry.height} px\n"
+                f"{created}\n"
+                f"{entry.source}"
+            )
         )
 
     def _select_entry_by_id(self, entry_id: str) -> None:
