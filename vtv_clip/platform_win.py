@@ -10,7 +10,10 @@ from ctypes import wintypes
 
 from PIL import Image, ImageGrab
 
-from vtv_clip.window_overlap import overlapping_window_hwnds
+from vtv_clip.window_overlap import (
+    find_obscuring_top_level,
+    sample_points_in_rect,
+)
 
 
 def set_dpi_aware() -> None:
@@ -85,21 +88,18 @@ def _window_title(hwnd) -> str:
     return buffer.value
 
 
-def _visible_windows():
+def _find_vtv_main_window() -> tuple[int, str, int, int, int, int] | None:
     user32 = ctypes.windll.user32
-    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-    user32.GetWindowTextLengthW.restype = ctypes.c_int
-    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     user32.IsWindowVisible.argtypes = [wintypes.HWND]
     user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-    found = []
+    found: list[tuple[int, str, int, int, int, int]] = []
 
     @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
     def callback(hwnd, _lparam):
         if not user32.IsWindowVisible(hwnd):
             return True
         title = _window_title(hwnd)
-        if not title:
+        if not title.startswith("VTV-9000"):
             return True
         rect = wintypes.RECT()
         user32.GetWindowRect(hwnd, ctypes.byref(rect))
@@ -107,26 +107,82 @@ def _visible_windows():
         return True
 
     user32.EnumWindows(callback, 0)
-    return found
+    return found[0] if found else None
+
+
+GA_ROOT = 2
+GW_OWNER = 4
+
+
+def _root_hwnd(user32, hwnd: int) -> int:
+    if not hwnd:
+        return 0
+    root = user32.GetAncestor(hwnd, GA_ROOT)
+    return root or hwnd
+
+
+def _owner_hwnd(user32, hwnd: int) -> int:
+    return user32.GetWindow(hwnd, GW_OWNER) or 0
+
+
+def _hit_top_level_at(user32, x: int, y: int) -> int:
+    user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    user32.WindowFromPoint.restype = wintypes.HWND
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetAncestor.restype = wintypes.HWND
+    point = wintypes.POINT(x, y)
+    hwnd = user32.WindowFromPoint(point)
+    return _root_hwnd(user32, hwnd)
 
 
 def capture_screen() -> Image.Image:
-    windows = _visible_windows()
-    vtv = next((item for item in windows if item[1].startswith("VTV-9000")), None)
+    vtv = _find_vtv_main_window()
     if vtv is None:
         return ImageGrab.grab(all_screens=True)
 
     hwnd, _title, left, top, right, bottom = vtv
-    overlaps = overlapping_window_hwnds(hwnd, left, top, right, bottom, windows)
-
     user32 = ctypes.windll.user32
     user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     user32.ShowWindow.restype = wintypes.BOOL
-    hidden = []
+    user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetWindow.restype = wintypes.HWND
+
+    points = sample_points_in_rect(left, top, right, bottom)
+
+    def title_of(h: int) -> str:
+        return _window_title(h)
+
+    def root_of(h: int) -> int:
+        return _root_hwnd(user32, h)
+
+    def owner_of(h: int) -> int:
+        return _owner_hwnd(user32, h)
+
+    def hit_top(x: int, y: int) -> int:
+        return _hit_top_level_at(user32, x, y)
+
+    hidden: list[int] = []
+    hidden_set: set[int] = set()
     try:
-        for other_hwnd in overlaps:
-            if user32.ShowWindow(other_hwnd, 0):
-                hidden.append(other_hwnd)
+        for _ in range(48):
+            other = find_obscuring_top_level(
+                hwnd,
+                left,
+                top,
+                right,
+                bottom,
+                points,
+                hit_top,
+                title_of=title_of,
+                root_of=root_of,
+                owner_of=owner_of,
+                already_hidden=hidden_set,
+            )
+            if other is None:
+                break
+            if user32.ShowWindow(other, 0):
+                hidden.append(other)
+                hidden_set.add(other)
         if hidden:
             time.sleep(0.15)
         return ImageGrab.grab(bbox=(left, top, right, bottom), all_screens=True)
