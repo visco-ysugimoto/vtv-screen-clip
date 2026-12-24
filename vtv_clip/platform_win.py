@@ -10,6 +10,7 @@ from ctypes import wintypes
 
 from PIL import Image, ImageGrab
 
+from vtv_clip.capture_errors import format_capture_blocked_message, window_display_name
 from vtv_clip.capture_quality import image_mostly_blank
 from vtv_clip.window_overlap import (
     find_obscuring_top_level,
@@ -166,41 +167,49 @@ def _bitmap_to_image(gdi32, hdc, bitmap, width: int, height: int) -> Image.Image
     return Image.frombuffer("RGB", (width, height), buffer, "raw", "BGRX", 0, 1)
 
 
-def _capture_hwnd_printwindow(hwnd: int) -> Image.Image | None:
+ERROR_ACCESS_DENIED = 5
+
+
+def _capture_hwnd_printwindow(hwnd: int) -> tuple[Image.Image | None, int | None]:
     """重なり窓に影響されず VTV  HWND の描画を取得する（PrintWindow）。"""
     user32 = ctypes.windll.user32
     gdi32 = ctypes.windll.gdi32
+    kernel32 = ctypes.windll.kernel32
     user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
     user32.PrintWindow.restype = wintypes.BOOL
 
     rect = wintypes.RECT()
     if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-        return None
+        return None, None
     width = rect.right - rect.left
     height = rect.bottom - rect.top
     if width <= 0 or height <= 0:
-        return None
+        return None, None
 
     hwnd_dc = user32.GetWindowDC(hwnd)
     if not hwnd_dc:
-        return None
+        return None, None
     try:
         mem_dc = gdi32.CreateCompatibleDC(hwnd_dc)
         if not mem_dc:
-            return None
+            return None, None
         try:
             bmp = gdi32.CreateCompatibleBitmap(hwnd_dc, width, height)
             if not bmp:
-                return None
+                return None, None
             old = gdi32.SelectObject(mem_dc, bmp)
+            last_error: int | None = None
             try:
                 ok = user32.PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT)
                 if not ok:
+                    last_error = kernel32.GetLastError()
                     ok = user32.PrintWindow(hwnd, mem_dc, 0)
                 if not ok:
-                    return None
-                return _bitmap_to_image(gdi32, mem_dc, bmp, width, height)
+                    if last_error is None:
+                        last_error = kernel32.GetLastError()
+                    return None, last_error
+                return _bitmap_to_image(gdi32, mem_dc, bmp, width, height), None
             finally:
                 gdi32.SelectObject(mem_dc, old)
                 gdi32.DeleteObject(bmp)
@@ -216,7 +225,7 @@ def _capture_vtv_by_screen_grab(
     top: int,
     right: int,
     bottom: int,
-) -> Image.Image:
+) -> tuple[Image.Image, set[int]]:
     """隠せる重なり窓だけ一時非表示にしてから bbox 撮影（フォールバック）。"""
     user32 = ctypes.windll.user32
     user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
@@ -266,7 +275,7 @@ def _capture_vtv_by_screen_grab(
                 blocked.add(other)
         if hidden:
             time.sleep(0.15)
-        return ImageGrab.grab(bbox=(left, top, right, bottom), all_screens=True)
+        return ImageGrab.grab(bbox=(left, top, right, bottom), all_screens=True), blocked
     finally:
         for other_hwnd in hidden:
             user32.ShowWindow(other_hwnd, 8)
@@ -282,17 +291,115 @@ def _hit_top_level_at(user32, x: int, y: int) -> int:
     return _root_hwnd(user32, hwnd)
 
 
+def _obscuring_titles_over_vtv(
+    hwnd: int,
+    left: int,
+    top: int,
+    right: int,
+    bottom: int,
+) -> list[str]:
+    user32 = ctypes.windll.user32
+    points = sample_points_in_rect(left, top, right, bottom)
+
+    def title_of(h: int) -> str:
+        return _window_title(h)
+
+    def root_of(h: int) -> int:
+        return _root_hwnd(user32, h)
+
+    def owner_of(h: int) -> int:
+        return _owner_hwnd(user32, h)
+
+    def hit_top(x: int, y: int) -> int:
+        return _hit_top_level_at(user32, x, y)
+
+    other = find_obscuring_top_level(
+        hwnd,
+        left,
+        top,
+        right,
+        bottom,
+        points,
+        hit_top,
+        title_of=title_of,
+        root_of=root_of,
+        owner_of=owner_of,
+        already_hidden=frozenset(),
+    )
+    if other is None:
+        return []
+    return [window_display_name(title_of(other), other)]
+
+
+def _still_covered_by_blocked(
+    hwnd: int,
+    left: int,
+    top: int,
+    right: int,
+    bottom: int,
+    blocked: set[int],
+) -> bool:
+    if not blocked:
+        return False
+    user32 = ctypes.windll.user32
+    points = sample_points_in_rect(left, top, right, bottom)
+    for x, y in points:
+        top_hwnd = _hit_top_level_at(user32, x, y)
+        if top_hwnd in blocked:
+            return True
+    return find_obscuring_top_level(
+        hwnd,
+        left,
+        top,
+        right,
+        bottom,
+        points,
+        lambda px, py: _hit_top_level_at(user32, px, py),
+        title_of=lambda h: _window_title(h),
+        root_of=lambda h: _root_hwnd(user32, h),
+        owner_of=lambda h: _owner_hwnd(user32, h),
+        already_hidden=frozenset(),
+    ) in blocked
+
+
+def hint_if_obscured() -> str | None:
+    """切り抜き失敗後、手前窓がまだあるときの案内文。"""
+    vtv = _find_vtv_main_window()
+    if vtv is None:
+        return None
+    hwnd, _title, left, top, right, bottom = vtv
+    titles = _obscuring_titles_over_vtv(hwnd, left, top, right, bottom)
+    if titles:
+        return format_capture_blocked_message(titles)
+    return None
+
+
 def capture_screen() -> Image.Image:
     vtv = _find_vtv_main_window()
     if vtv is None:
         return ImageGrab.grab(all_screens=True)
 
     hwnd, _title, left, top, right, bottom = vtv
-    printed = _capture_hwnd_printwindow(hwnd)
+    printed, print_error = _capture_hwnd_printwindow(hwnd)
     if printed is not None and not image_mostly_blank(printed):
         return printed
 
-    return _capture_vtv_by_screen_grab(hwnd, left, top, right, bottom)
+    front_titles = _obscuring_titles_over_vtv(hwnd, left, top, right, bottom)
+    if print_error == ERROR_ACCESS_DENIED and front_titles:
+        raise OSError(format_capture_blocked_message(front_titles))
+
+    image, blocked_hwnds = _capture_vtv_by_screen_grab(hwnd, left, top, right, bottom)
+    if blocked_hwnds:
+        blocked_titles = [
+            window_display_name(_window_title(h), h) for h in sorted(blocked_hwnds)
+        ]
+        if _still_covered_by_blocked(hwnd, left, top, right, bottom, blocked_hwnds):
+            raise OSError(format_capture_blocked_message(blocked_titles))
+
+    if image_mostly_blank(image) and front_titles:
+        raise OSError(format_capture_blocked_message(front_titles))
+
+    return image
 
 
 def beep(success: bool) -> None:

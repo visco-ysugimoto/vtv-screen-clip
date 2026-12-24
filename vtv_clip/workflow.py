@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 from PIL import Image
@@ -50,14 +51,23 @@ def clip_from_screen(
     record_history: bool = True,
 ) -> ClipResult:
     image = capture_screen()
-    return clip_from_image(
-        image,
-        store,
-        save_path=save_path,
-        to_clipboard=to_clipboard,
-        source="screen",
-        record_history=record_history,
-    )
+    try:
+        return clip_from_image(
+            image,
+            store,
+            save_path=save_path,
+            to_clipboard=to_clipboard,
+            source="screen",
+            record_history=record_history,
+        )
+    except LookupError as err:
+        if sys.platform == "win32":
+            from vtv_clip.platform_win import hint_if_obscured
+
+            hint = hint_if_obscured()
+            if hint:
+                raise OSError(hint) from err
+        raise
 
 
 def run_screen_clip_with_feedback(
