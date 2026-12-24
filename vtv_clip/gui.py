@@ -1,14 +1,31 @@
-"""VTV 画像クリップのメイン GUI（tkinter）。"""
+"""VTV 画像クリップのメイン GUI（PySide6）。"""
 
 from __future__ import annotations
 
 import sys
 import threading
-import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
 
-from PIL import Image, ImageTk
+from PIL import Image
+from PySide6.QtCore import QObject, QSize, Qt, Signal
+from PySide6.QtGui import QFont, QImage, QKeySequence, QPixmap, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QSizePolicy,
+    QSplitter,
+    QVBoxLayout,
+    QWidget,
+)
 
 from vtv_clip.history import HistoryEntry, HistoryStore
 from vtv_clip.paths import app_dir, load_hotkey
@@ -23,167 +40,308 @@ from vtv_clip.workflow import clip_from_image, iter_folder_images, run_screen_cl
 
 
 THUMB_SIZE = (160, 120)
-PREVIEW_MAX = (480, 360)
+PREVIEW_MAX = (720, 540)
+
+STYLE = """
+QMainWindow, QWidget#Root {
+    background: #f4f6f8;
+    color: #1c2430;
+    font-family: "Yu Gothic UI", "Segoe UI";
+    font-size: 13px;
+}
+QLabel#Title {
+    font-size: 20px;
+    font-weight: 700;
+}
+QLabel#Hint, QLabel#Meta, QLabel#Count {
+    color: #5c6b7a;
+}
+QLabel#Hotkey {
+    background: #e7eef8;
+    color: #1d4f91;
+    border-radius: 10px;
+    padding: 6px 10px;
+    font-weight: 600;
+}
+QFrame#Card {
+    background: #ffffff;
+    border: 1px solid #d9e1ea;
+    border-radius: 12px;
+}
+QPushButton {
+    background: #ffffff;
+    border: 1px solid #cfd8e3;
+    border-radius: 8px;
+    padding: 8px 14px;
+    min-height: 20px;
+}
+QPushButton:hover { background: #f3f7fb; }
+QPushButton:disabled { color: #8b98a6; background: #eef2f5; }
+QPushButton#Primary {
+    background: #1f6feb;
+    color: white;
+    border: none;
+    font-weight: 700;
+    padding: 10px 16px;
+}
+QPushButton#Primary:hover { background: #1a5fd0; }
+QPushButton#Primary:disabled { background: #9bb8e8; color: #f4f7fb; }
+QPushButton#Danger {
+    color: #9b2c2c;
+    border-color: #e4bcbc;
+}
+QListWidget {
+    background: transparent;
+    border: none;
+    outline: none;
+}
+QListWidget::item {
+    background: #ffffff;
+    border: 1px solid #e2e8ef;
+    border-radius: 10px;
+    margin: 0 0 8px 0;
+    padding: 6px;
+}
+QListWidget::item:selected {
+    background: #eaf2ff;
+    border: 1px solid #1f6feb;
+    color: #1c2430;
+}
+QLabel#Banner {
+    border-radius: 8px;
+    padding: 8px 12px;
+}
+QLabel#Banner[kind="info"] { background: #eaf2ff; color: #1d4f91; }
+QLabel#Banner[kind="ok"] { background: #e7f6ee; color: #1f7a46; }
+QLabel#Banner[kind="error"] { background: #fdecec; color: #9b2c2c; }
+QProgressBar {
+    border: none;
+    background: #e2e8ef;
+    border-radius: 4px;
+    height: 8px;
+    text-align: center;
+}
+QProgressBar::chunk { background: #1f6feb; border-radius: 4px; }
+"""
 
 
-class VtvClipApp:
+def _pil_to_pixmap(image: Image.Image) -> QPixmap:
+    rgba = image.convert("RGBA")
+    data = rgba.tobytes("raw", "RGBA")
+    qimage = QImage(data, rgba.width, rgba.height, QImage.Format.Format_RGBA8888)
+    return QPixmap.fromImage(qimage.copy())
+
+
+class _Bridge(QObject):
+    hotkey = Signal()
+    clip_ready = Signal(object, object)
+    clip_copied = Signal(str, object, object)
+    clip_failed = Signal(str)
+    clip_finished = Signal()
+    batch_progress = Signal(int, int, int, int)
+    batch_done = Signal(str, list)
+
+
+class VtvClipApp(QMainWindow):
     def __init__(self, hotkey: str) -> None:
+        super().__init__()
         set_dpi_aware()
         self.hotkey = hotkey
         self.store = HistoryStore()
-        self._thumb_refs: list[ImageTk.PhotoImage] = []
-        self._thumb_cache: dict[str, ImageTk.PhotoImage] = {}
+        self._thumb_cache: dict[str, QPixmap] = {}
+        self._entries: dict[str, HistoryEntry] = {}
         self._selected_id: str | None = None
+        self._preview_pixmap: QPixmap | None = None
         self._screen_clip_busy = False
-
-        self.root = tk.Tk()
-        self.root.title("VTV画像クリップ")
-        self.root.geometry("1040x680")
-        self.root.minsize(960, 600)
-        self._build_ui()
+        self._batch_busy = False
+        self._bridge = _Bridge()
         self._hotkey: HotkeyRegistration | None = None
-        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        self.setWindowTitle("VTV画像クリップ")
+        self.resize(1120, 720)
+        self.setMinimumSize(980, 640)
+        self._build_ui()
+        self._bridge.hotkey.connect(self._on_screen_clip)
+        self._bridge.clip_ready.connect(self._show_clip_in_history)
+        self._bridge.clip_copied.connect(self._after_clip_success)
+        self._bridge.clip_failed.connect(self._after_clip_fail)
+        self._bridge.clip_finished.connect(self._clear_clip_busy)
+        self._bridge.batch_progress.connect(self._update_batch_progress)
+        self._bridge.batch_done.connect(self._after_batch)
         self.refresh_history()
         self._setup_hotkey()
 
     def _build_ui(self) -> None:
-        style = ttk.Style(self.root)
-        if "vista" in style.theme_names():
-            style.theme_use("vista")
-        style.configure("Toolbar.TLabelframe", padding=8)
-        style.configure("Toolbar.TLabelframe.Label", font=("Yu Gothic UI", 9))
-        style.configure("Pane.TLabelframe.Label", font=("Yu Gothic UI", 10, "bold"))
-        style.configure("Status.TLabel", padding=(12, 6))
-        style.configure("Hint.TLabel", foreground="#555555")
+        root = QWidget()
+        root.setObjectName("Root")
+        self.setCentralWidget(root)
+        layout = QVBoxLayout(root)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(12)
 
-        toolbar = ttk.Frame(self.root, padding=(12, 10, 12, 4))
-        toolbar.pack(fill=tk.X)
+        header = QHBoxLayout()
+        title_box = QVBoxLayout()
+        title = QLabel("VTV画像クリップ")
+        title.setObjectName("Title")
+        hint = QLabel("グレーの枠に囲まれたカメラ画像だけを切り抜きます。")
+        hint.setObjectName("Hint")
+        title_box.addWidget(title)
+        title_box.addWidget(hint)
+        header.addLayout(title_box, 1)
+        hotkey = QLabel(f"ショートカット  {self.hotkey}")
+        hotkey.setObjectName("Hotkey")
+        hotkey.setToolTip("hotkey.txt で変更できます")
+        header.addWidget(hotkey, 0, Qt.AlignmentFlag.AlignTop)
+        layout.addLayout(header)
 
-        clip_group = ttk.LabelFrame(toolbar, text="切り抜き", style="Toolbar.TLabelframe")
-        clip_group.pack(side=tk.LEFT, fill=tk.Y)
-        self._toolbar_buttons: list[ttk.Button] = []
-        for text, command in (
-            ("画面から切り抜く", self._on_screen_clip),
-            ("画像ファイルを開く…", self._on_open_file),
-            ("フォルダを一括処理…", self._on_folder_batch),
-        ):
-            button = ttk.Button(clip_group, text=text, command=command)
-            button.pack(side=tk.LEFT, padx=(0, 8))
-            self._toolbar_buttons.append(button)
+        actions = QHBoxLayout()
+        self.clip_button = QPushButton("画面から切り抜く")
+        self.clip_button.setObjectName("Primary")
+        self.clip_button.clicked.connect(self._on_screen_clip)
+        self.open_button = QPushButton("画像ファイルを開く…")
+        self.open_button.clicked.connect(self._on_open_file)
+        self.batch_button = QPushButton("フォルダを一括処理…")
+        self.batch_button.clicked.connect(self._on_folder_batch)
+        for button in (self.clip_button, self.open_button, self.batch_button):
+            button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+            actions.addWidget(button)
+        actions.addStretch(1)
+        layout.addLayout(actions)
 
-        history_group = ttk.LabelFrame(toolbar, text="履歴", style="Toolbar.TLabelframe")
-        history_group.pack(side=tk.LEFT, fill=tk.Y, padx=(12, 0))
-        for text, command in (
-            ("選択をクリップボードへ", self._on_copy_selected),
-            ("履歴を更新", self.refresh_history),
-            ("履歴をクリア…", self._on_clear_history),
-        ):
-            button = ttk.Button(history_group, text=text, command=command)
-            button.pack(side=tk.LEFT, padx=(0, 8))
-            self._toolbar_buttons.append(button)
+        self.banner = QLabel("準備完了")
+        self.banner.setObjectName("Banner")
+        self.banner.setWordWrap(True)
+        self.banner.setProperty("kind", "info")
+        layout.addWidget(self.banner)
 
-        hotkey_label = ttk.Label(
-            self.root,
-            text=f"ショートカット: {self.hotkey}　　hotkey.txt で変更できます",
-            style="Hint.TLabel",
-            padding=(14, 0, 12, 6),
-        )
-        hotkey_label.pack(fill=tk.X)
+        self.progress = QProgressBar()
+        self.progress.setTextVisible(False)
+        self.progress.hide()
+        layout.addWidget(self.progress)
 
-        self.status = tk.StringVar(value="準備完了")
-        self.status_bar = ttk.Label(
-            self.root, textvariable=self.status, anchor=tk.W, style="Status.TLabel"
-        )
-        self.status_bar.pack(fill=tk.X, side=tk.BOTTOM)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.addWidget(self._build_history_card())
+        splitter.addWidget(self._build_preview_card())
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
+        splitter.setSizes([640, 420])
+        layout.addWidget(splitter, 1)
 
-        paned = ttk.Panedwindow(self.root, orient=tk.HORIZONTAL)
-        paned.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 10))
+    def _build_history_card(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("Card")
+        box = QVBoxLayout(card)
+        box.setContentsMargins(14, 12, 14, 12)
+        head = QHBoxLayout()
+        label = QLabel("切り抜き履歴")
+        label.setFont(QFont("Yu Gothic UI", 12, QFont.Weight.Bold))
+        self.count_label = QLabel("0 件")
+        self.count_label.setObjectName("Count")
+        head.addWidget(label)
+        head.addStretch(1)
+        head.addWidget(self.count_label)
+        box.addLayout(head)
+        note = QLabel("新しい順です。選ぶと右に表示します。ダブルクリックで再コピーします。")
+        note.setObjectName("Hint")
+        box.addWidget(note)
 
-        self.history_frame = ttk.LabelFrame(
-            paned, text="切り抜き履歴（新しい順）", style="Pane.TLabelframe", padding=8
-        )
-        preview_frame = ttk.LabelFrame(
-            paned, text="プレビュー", style="Pane.TLabelframe", padding=10
-        )
-        paned.add(self.history_frame, weight=3)
-        paned.add(preview_frame, weight=2)
+        self.history_list = QListWidget()
+        self.history_list.setIconSize(QSize(*THUMB_SIZE))
+        self.history_list.setSpacing(2)
+        self.history_list.setUniformItemSizes(True)
+        self.history_list.currentItemChanged.connect(self._on_history_selected)
+        self.history_list.itemDoubleClicked.connect(self._on_history_activated)
+        box.addWidget(self.history_list, 1)
+        copy_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Return), self.history_list)
+        copy_shortcut.activated.connect(self._on_copy_selected)
+        enter_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Enter), self.history_list)
+        enter_shortcut.activated.connect(self._on_copy_selected)
 
-        ttk.Label(
-            self.history_frame,
-            text="項目を選ぶと、右のプレビューに表示します。",
-            style="Hint.TLabel",
-        ).pack(anchor=tk.W, pady=(0, 6))
+        tools = QHBoxLayout()
+        refresh = QPushButton("履歴を更新")
+        refresh.clicked.connect(self.refresh_history)
+        self.clear_button = QPushButton("履歴をクリア…")
+        self.clear_button.setObjectName("Danger")
+        self.clear_button.clicked.connect(self._on_clear_history)
+        tools.addWidget(refresh)
+        tools.addStretch(1)
+        tools.addWidget(self.clear_button)
+        box.addLayout(tools)
+        return card
 
-        canvas_wrap = ttk.Frame(self.history_frame)
-        canvas_wrap.pack(fill=tk.BOTH, expand=True)
-        self.history_canvas = tk.Canvas(canvas_wrap, highlightthickness=0, background="#f7f7f7")
-        scrollbar = ttk.Scrollbar(canvas_wrap, orient=tk.VERTICAL, command=self.history_canvas.yview)
-        self.history_inner = ttk.Frame(self.history_canvas)
-        self.history_inner.bind(
-            "<Configure>",
-            lambda _e: self.history_canvas.configure(scrollregion=self.history_canvas.bbox("all")),
-        )
-        self._history_window = self.history_canvas.create_window(
-            (0, 0), window=self.history_inner, anchor=tk.NW
-        )
-        self.history_canvas.bind(
-            "<Configure>",
-            lambda event: self.history_canvas.itemconfigure(
-                self._history_window, width=event.width
-            ),
-        )
-        self.history_canvas.configure(yscrollcommand=scrollbar.set)
-        self.history_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-
-        self.preview_label = ttk.Label(
-            preview_frame,
-            text="左の一覧から画像を選ぶと、ここに表示します。",
-            anchor=tk.CENTER,
-            justify=tk.CENTER,
-            wraplength=280,
-        )
-        self.preview_label.pack(fill=tk.BOTH, expand=True)
-        self.preview_label.bind(
-            "<Configure>",
-            lambda event: self.preview_label.configure(wraplength=max(160, event.width - 16)),
-        )
-        self.preview_meta = ttk.Label(preview_frame, text="", justify=tk.LEFT)
-        self.preview_meta.pack(fill=tk.X, pady=(10, 0))
-
-        self.progress = ttk.Progressbar(self.root, mode="determinate")
-        self.progress.pack(fill=tk.X, padx=12, pady=(0, 6))
-        self.progress.pack_forget()
+    def _build_preview_card(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("Card")
+        box = QVBoxLayout(card)
+        box.setContentsMargins(14, 12, 14, 12)
+        label = QLabel("プレビュー")
+        label.setFont(QFont("Yu Gothic UI", 12, QFont.Weight.Bold))
+        box.addWidget(label)
+        self.preview_label = QLabel("左の一覧から画像を選ぶと、ここに表示します。")
+        self.preview_label.setObjectName("Hint")
+        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_label.setWordWrap(True)
+        self.preview_label.setMinimumHeight(240)
+        self.preview_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        box.addWidget(self.preview_label, 1)
+        self.preview_meta = QLabel("")
+        self.preview_meta.setObjectName("Meta")
+        self.preview_meta.setWordWrap(True)
+        box.addWidget(self.preview_meta)
+        self.copy_button = QPushButton("選択をクリップボードへ")
+        self.copy_button.setEnabled(False)
+        self.copy_button.setToolTip("一覧で選んだ画像をコピーします。ダブルクリックまたは Enter でもコピーできます。")
+        self.copy_button.clicked.connect(self._on_copy_selected)
+        box.addWidget(self.copy_button)
+        return card
 
     def _setup_hotkey(self) -> None:
         if sys.platform != "win32":
-            self.status.set("この環境ではホットキーは無効です。ボタンまたはファイル入力を使ってください。")
+            self._set_banner("この環境ではホットキーは無効です。ボタンまたはファイル入力を使ってください。", "info")
             return
+
         def on_hotkey() -> None:
-            self.root.after(0, self._on_screen_clip)
+            self._bridge.hotkey.emit()
 
         self._hotkey = HotkeyRegistration(self.hotkey, on_hotkey)
         if not self._hotkey.register():
-            messagebox.showwarning(
-                "ショートカット",
+            self._set_banner(
                 f"ショートカット {self.hotkey} を登録できません。"
                 "他のソフトが使用中の可能性があります。hotkey.txt のキーを変えて再起動してください。",
+                "error",
             )
 
-    def _on_close(self) -> None:
+    def closeEvent(self, event) -> None:  # noqa: N802
         if self._hotkey:
             self._hotkey.unregister()
-        self.root.destroy()
+        event.accept()
 
-    def _set_status(self, text: str) -> None:
-        self.status.set(text)
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._apply_preview_pixmap()
+
+    def _set_banner(self, text: str, kind: str = "info") -> None:
+        self.banner.setText(text)
+        self.banner.setProperty("kind", kind)
+        self.banner.style().unpolish(self.banner)
+        self.banner.style().polish(self.banner)
+
+    def _set_busy_controls(self, busy: bool) -> None:
+        self.clip_button.setEnabled(not busy)
+        self.open_button.setEnabled(not busy)
+        self.batch_button.setEnabled(not busy)
+        self.clear_button.setEnabled(not busy)
 
     def _on_screen_clip(self) -> None:
+        if self._batch_busy:
+            self._set_banner("一括処理中です。終わるまで画面の切り抜きはできません。", "info")
+            return
         if self._screen_clip_busy:
+            self._set_banner("切り抜き中です。終わるまで次の操作を待っています。", "info")
             return
         self._screen_clip_busy = True
-        self._set_status("画面を切り抜いています…")
-        self.root.update_idletasks()
+        self._set_busy_controls(True)
+        self._set_banner("画面を切り抜いています…", "info")
 
         def work() -> None:
             try:
@@ -192,30 +350,30 @@ class VtvClipApp:
                 )
                 entry = result.entry
                 image = result.image
-                # 一覧はクリップボード書き込みより先に出す。
-                self.root.after(
-                    0,
-                    lambda ent=entry, im=image: self._show_clip_in_history(ent, im),
-                )
+                self._bridge.clip_ready.emit(entry, image)
                 copy_image_to_clipboard(image)
                 beep(True)
-                msg = f"切り抜きました: {image.size[0]} x {image.size[1]} px（クリップボード）"
-                self.root.after(
-                    0,
-                    lambda m=msg, ent=entry, im=image: self._after_clip_success(m, ent, im),
+                message = (
+                    f"切り抜きました: {image.size[0]} x {image.size[1]} px（クリップボード）"
                 )
+                self._bridge.clip_copied.emit(message, entry, image)
             except LookupError as error:
                 message = str(error)
                 beep(False)
-                self.root.after(0, lambda message=message: self._after_clip_fail(message))
+                self._bridge.clip_failed.emit(message)
             except OSError as error:
                 message = str(error)
                 beep(False)
-                self.root.after(0, lambda message=message: self._after_clip_fail(message))
+                self._bridge.clip_failed.emit(message)
             finally:
-                self.root.after(0, lambda: setattr(self, "_screen_clip_busy", False))
+                self._bridge.clip_finished.emit()
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _clear_clip_busy(self) -> None:
+        self._screen_clip_busy = False
+        if not self._batch_busy:
+            self._set_busy_controls(False)
 
     def _show_clip_in_history(
         self,
@@ -224,14 +382,12 @@ class VtvClipApp:
     ) -> None:
         if entry is None:
             return
-        already_shown = any(
-            getattr(child, "_history_id", None) == entry.id
-            for child in self.history_inner.winfo_children()
-        )
-        if already_shown:
+        if entry.id in self._entries and self._find_row(entry.id) >= 0:
             return
-        self._prepend_history_entry(entry, source_image)
-        self.root.update_idletasks()
+        self._entries[entry.id] = entry
+        self._insert_history_item(entry, 0, source_image)
+        self.count_label.setText(f"{self.history_list.count()} 件")
+        self.history_list.setCurrentRow(0)
 
     def _after_clip_success(
         self,
@@ -239,31 +395,27 @@ class VtvClipApp:
         entry: HistoryEntry | None = None,
         source_image: Image.Image | None = None,
     ) -> None:
-        self._set_status(message)
+        self._set_banner(message, "ok")
         if entry is not None:
             self._show_clip_in_history(entry, source_image)
-        else:
-            self.refresh_history()
 
     def _after_clip_fail(self, message: str) -> None:
-        self._set_status(message)
-        messagebox.showerror("切り抜き失敗", message)
+        self._set_banner(message, "error")
 
     def _on_open_file(self) -> None:
-        path = filedialog.askopenfilename(
-            title="切り抜く画像を選ぶ",
-            initialdir=str(app_dir()),
-            filetypes=[
-                ("画像", "*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.webp"),
-                ("すべて", "*.*"),
-            ],
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "切り抜く画像を選ぶ",
+            str(app_dir()),
+            "画像 (*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.webp);;すべて (*.*)",
         )
         if not path:
             return
-        save_path = filedialog.asksaveasfilename(
-            title="切り抜き結果の保存先（任意・キャンセル可）",
-            defaultextension=".png",
-            filetypes=[("PNG", "*.png")],
+        save_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "切り抜き結果の保存先（任意・キャンセル可）",
+            str(app_dir()),
+            "PNG (*.png)",
         )
         self._clip_file(Path(path), Path(save_path) if save_path else None)
 
@@ -277,34 +429,34 @@ class VtvClipApp:
                     to_clipboard=True,
                     source=f"file:{path.name}",
                 )
-            from vtv_clip.platform_services import beep
-
             beep(True)
-            msg = f"切り抜きました: {result.image.size[0]} x {result.image.size[1]} px"
+            message = f"切り抜きました: {result.image.size[0]} x {result.image.size[1]} px"
             if save_path:
-                msg += f" → {save_path}"
+                message += f" → {save_path}"
             else:
-                msg += "（クリップボード）"
-            self._after_clip_success(msg, result.entry, result.image)
+                message += "（クリップボード）"
+            self._after_clip_success(message, result.entry, result.image)
         except (LookupError, OSError) as error:
-            from vtv_clip.platform_services import beep
-
             beep(False)
             self._after_clip_fail(str(error))
 
     def _on_folder_batch(self) -> None:
-        folder = filedialog.askdirectory(title="画像フォルダを選ぶ", initialdir=str(app_dir()))
+        if self._screen_clip_busy or self._batch_busy:
+            self._set_banner("別の処理が終わるまで、一括処理は始められません。", "info")
+            return
+        folder = QFileDialog.getExistingDirectory(self, "画像フォルダを選ぶ", str(app_dir()))
         if not folder:
             return
         paths = iter_folder_images(Path(folder))
         if not paths:
-            messagebox.showinfo("一括処理", "このフォルダに対象の画像がありません。")
+            self._set_banner("このフォルダに対象の画像がありません。", "info")
             return
-        if not self.progress.winfo_ismapped():
-            self.progress.pack(fill=tk.X, padx=8, pady=(0, 4), before=self.status_bar)
-        self.progress["maximum"] = len(paths)
-        self.progress["value"] = 0
-        self._set_status(f"一括処理中… 0 / {len(paths)}")
+        self._batch_busy = True
+        self._set_busy_controls(True)
+        self.progress.setMaximum(len(paths))
+        self.progress.setValue(0)
+        self.progress.show()
+        self._set_banner(f"一括処理中… 0 / {len(paths)}", "info")
 
         def work() -> None:
             ok = 0
@@ -323,12 +475,7 @@ class VtvClipApp:
                     ok += 1
                 except Exception as error:
                     failures.append(f"{path.name}: {error}")
-                self.root.after(
-                    0,
-                    lambda i=index, o=ok, f=len(failures): self._update_batch_progress(
-                        i, len(paths), o, f
-                    ),
-                )
+                self._bridge.batch_progress.emit(index, len(paths), ok, len(failures))
             if last_cropped is not None:
                 try:
                     copy_image_to_clipboard(last_cropped)
@@ -337,211 +484,208 @@ class VtvClipApp:
             summary = f"完了: 成功 {ok} 件"
             if failures:
                 summary += f"、失敗 {len(failures)} 件"
-            self.root.after(
-                0,
-                lambda: self._after_batch(summary, failures),
-            )
+            self._bridge.batch_done.emit(summary, failures)
 
         threading.Thread(target=work, daemon=True).start()
 
     def _update_batch_progress(self, current: int, total: int, ok: int, fail: int) -> None:
-        self.progress["value"] = current
-        self._set_status(f"一括処理中… {current} / {total}（成功 {ok}、失敗 {fail}）")
+        self.progress.setValue(current)
+        self._set_banner(f"一括処理中… {current} / {total}（成功 {ok}、失敗 {fail}）", "info")
 
-    def _after_batch(self, summary: str, failures: list[str]) -> None:
-        self.progress.pack_forget()
-        self._set_status(summary)
+    def _after_batch(self, summary: str, failures: list) -> None:
+        self._batch_busy = False
+        self.progress.hide()
+        self._set_busy_controls(False)
         self.refresh_history()
         if failures:
-            detail = "\n".join(failures[:12])
-            if len(failures) > 12:
-                detail += f"\n…他 {len(failures) - 12} 件"
-            messagebox.showwarning("一括処理", f"{summary}\n\n{detail}")
+            detail = " / ".join(failures[:3])
+            if len(failures) > 3:
+                detail += f" / …他 {len(failures) - 3} 件"
+            self._set_banner(f"{summary}。{detail}", "error")
         else:
-            messagebox.showinfo("一括処理", summary)
+            self._set_banner(summary, "ok")
 
     def refresh_history(self) -> None:
-        for child in self.history_inner.winfo_children():
-            child.destroy()
-        self._thumb_refs.clear()
-        live_ids = {e.id for e in self.store.list_entries()}
-        self._thumb_cache = {k: v for k, v in self._thumb_cache.items() if k in live_ids}
-        entries = self.store.list_entries()
-        self.history_frame.configure(text=f"切り抜き履歴（新しい順・{len(entries)} 件）")
+        selected = self._selected_id
+        self.history_list.clear()
+        self._entries = {entry.id: entry for entry in self.store.list_entries()}
+        live_ids = set(self._entries)
+        self._thumb_cache = {key: value for key, value in self._thumb_cache.items() if key in live_ids}
+        entries = list(self._entries.values())
+        entries.sort(key=lambda entry: entry.created_at, reverse=True)
+        self.count_label.setText(f"{len(entries)} 件")
         if not entries:
             self._selected_id = None
             self._show_empty_preview()
-            ttk.Label(self.history_inner, text="まだ履歴がありません。").pack(
-                anchor=tk.W, padx=8, pady=10
-            )
+            self.copy_button.setEnabled(False)
             return
-        for row, entry in enumerate(entries):
-            self._add_history_row(entry, row)
-        if self._selected_id:
-            self._select_entry_by_id(self._selected_id)
+        for entry in entries:
+            self._insert_history_item(entry, self.history_list.count())
+        if selected and selected in self._entries:
+            row = self._find_row(selected)
+            if row >= 0:
+                self.history_list.setCurrentRow(row)
+                return
+        self.history_list.setCurrentRow(0)
 
     def _show_empty_preview(self) -> None:
-        self.preview_label.configure(
-            image="",
-            text="左の一覧から画像を選ぶと、ここに表示します。",
-        )
-        self.preview_meta.configure(text="")
+        self._preview_pixmap = None
+        self.preview_label.setPixmap(QPixmap())
+        self.preview_label.setText("左の一覧から画像を選ぶと、ここに表示します。")
+        self.preview_meta.setText("")
 
     def _on_clear_history(self) -> None:
-        if self._screen_clip_busy:
-            messagebox.showinfo("履歴をクリア", "切り抜きの処理中は履歴を消せません。")
+        if self._screen_clip_busy or self._batch_busy:
+            self._set_banner("処理中は履歴を消せません。", "info")
             return
         entries = self.store.list_entries()
         saved_images = list(self.store.root.glob("*.png"))
         if not entries and not saved_images:
-            messagebox.showinfo("履歴をクリア", "削除する履歴はありません。")
+            self._set_banner("削除する履歴はありません。", "info")
             return
-        confirmed = messagebox.askyesno(
-            "履歴をクリア",
-            "保存した履歴をすべて削除します。\n\n"
-            "一覧と clip_history 内の画像は消え、元に戻せません。\n"
-            "削除してよろしいですか？",
-            icon=messagebox.WARNING,
-            default=messagebox.NO,
+        box = QMessageBox(self)
+        box.setWindowTitle("履歴をクリア")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText("保存した履歴をすべて削除します。")
+        box.setInformativeText(
+            "一覧と clip_history 内の画像は消え、元に戻せません。\n削除してよろしいですか？"
         )
-        if not confirmed:
-            self._set_status("履歴の削除をやめました。")
+        delete_button = box.addButton("削除する", QMessageBox.ButtonRole.DestructiveRole)
+        cancel_button = box.addButton("キャンセル", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel_button)
+        box.setEscapeButton(cancel_button)
+        box.exec()
+        if box.clickedButton() is not delete_button:
+            self._set_banner("履歴の削除をやめました。", "info")
             return
         try:
             self.store.clear()
         except OSError as error:
-            messagebox.showerror("履歴をクリア", str(error))
+            self._set_banner(str(error), "error")
             return
         self._selected_id = None
         self._thumb_cache.clear()
         self.refresh_history()
-        self._set_status("履歴をすべて削除しました。")
+        self._set_banner("履歴をすべて削除しました。", "ok")
 
-    def _prepend_history_entry(
+    def _thumb_pixmap(
         self,
         entry: HistoryEntry,
         source_image: Image.Image | None = None,
-    ) -> None:
-        for child in list(self.history_inner.winfo_children()):
-            info = child.grid_info()
-            if not info:
-                child.destroy()
-                continue
-            child.grid(row=int(info["row"]) + 1)
-        self._add_history_row(entry, 0, source_image=source_image)
-        count = len(self.store.list_entries())
-        self.history_frame.configure(text=f"切り抜き履歴（新しい順・{count} 件）")
-        self._select_entry(entry, source_image=source_image)
-
-    def _thumb_photo(
-        self,
-        entry: HistoryEntry,
-        *,
-        source_image: Image.Image | None = None,
-    ) -> ImageTk.PhotoImage | None:
-        if entry.id in self._thumb_cache:
-            return self._thumb_cache[entry.id]
+    ) -> QPixmap | None:
+        cached = self._thumb_cache.get(entry.id)
+        if cached is not None:
+            return cached
         try:
             if source_image is not None:
-                thumb_img = make_thumbnail(source_image, THUMB_SIZE)
+                thumb = make_thumbnail(source_image, THUMB_SIZE)
             else:
-                with Image.open(self.store.entry_path(entry)) as img:
-                    thumb_img = make_thumbnail(img, THUMB_SIZE)
-            photo = ImageTk.PhotoImage(thumb_img)
+                with Image.open(self.store.entry_path(entry)) as image:
+                    thumb = make_thumbnail(image, THUMB_SIZE)
+            pixmap = _pil_to_pixmap(thumb)
         except OSError:
             return None
-        self._thumb_cache[entry.id] = photo
-        self._thumb_refs.append(photo)
-        return photo
+        self._thumb_cache[entry.id] = pixmap
+        return pixmap
 
-    def _add_history_row(
+    def _insert_history_item(
         self,
         entry: HistoryEntry,
         row: int,
-        *,
         source_image: Image.Image | None = None,
     ) -> None:
-        frame = ttk.Frame(self.history_inner, padding=(6, 6))
-        frame._history_id = entry.id
-        frame.grid(row=row, column=0, sticky=tk.EW, pady=3)
-        self.history_inner.columnconfigure(0, weight=1)
-        thumb = self._thumb_photo(entry, source_image=source_image)
-        if thumb is None:
-            ttk.Label(frame, text=entry.filename).pack(side=tk.LEFT)
-            return
-        btn = ttk.Button(
-            frame,
-            image=thumb,
-            command=lambda e=entry: self._select_entry(e),
-        )
-        btn.pack(side=tk.LEFT)
         created = entry.created_at.replace("T", " ").split("+")[0][:19]
-        meta = f"{created}\n{entry.width}×{entry.height} px\n{entry.source}"
-        ttk.Label(frame, text=meta, justify=tk.LEFT).pack(side=tk.LEFT, padx=10)
-        ttk.Button(frame, text="コピー", command=lambda e=entry: self._copy_entry(e)).pack(
-            side=tk.RIGHT, padx=(8, 0)
-        )
+        item = QListWidgetItem(f"{created}\n{entry.width}×{entry.height} px\n{entry.source}")
+        item.setData(Qt.ItemDataRole.UserRole, entry.id)
+        pixmap = self._thumb_pixmap(entry, source_image)
+        if pixmap is not None:
+            item.setIcon(pixmap)
+        item.setSizeHint(QSize(320, 136))
+        self.history_list.insertItem(row, item)
+
+    def _on_history_activated(self, item: QListWidgetItem) -> None:
+        entry_id = item.data(Qt.ItemDataRole.UserRole)
+        entry = self._entries.get(entry_id)
+        if entry is not None:
+            self._copy_entry(entry)
+
+    def _find_row(self, entry_id: str) -> int:
+        for row in range(self.history_list.count()):
+            item = self.history_list.item(row)
+            if item is not None and item.data(Qt.ItemDataRole.UserRole) == entry_id:
+                return row
+        return -1
+
+    def _on_history_selected(self, current: QListWidgetItem | None, _previous) -> None:
+        if current is None:
+            return
+        entry_id = current.data(Qt.ItemDataRole.UserRole)
+        entry = self._entries.get(entry_id)
+        if entry is not None:
+            self._select_entry(entry)
 
     def _select_entry(
         self,
         entry: HistoryEntry,
-        *,
         source_image: Image.Image | None = None,
     ) -> None:
         self._selected_id = entry.id
         try:
             if source_image is not None:
-                preview_img = make_thumbnail(source_image, PREVIEW_MAX)
+                preview = make_thumbnail(source_image, PREVIEW_MAX)
             else:
-                with Image.open(self.store.entry_path(entry)) as img:
-                    preview_img = make_thumbnail(img, PREVIEW_MAX)
-            photo = ImageTk.PhotoImage(preview_img)
+                with Image.open(self.store.entry_path(entry)) as image:
+                    preview = make_thumbnail(image, PREVIEW_MAX)
+            pixmap = _pil_to_pixmap(preview)
         except OSError as error:
-            self.preview_label.configure(image="", text=str(error))
+            self._preview_pixmap = None
+            self.preview_label.setPixmap(QPixmap())
+            self.preview_label.setText(str(error))
+            self.copy_button.setEnabled(False)
             return
-        self._thumb_refs.append(photo)
-        self.preview_label.configure(image=photo, text="")
+        self._preview_pixmap = pixmap
+        self.preview_label.setText("")
+        self._apply_preview_pixmap()
+        self.copy_button.setEnabled(True)
         created = entry.created_at.replace("T", " ").split("+")[0][:19]
-        self.preview_meta.configure(
-            text=(
-                f"{entry.width}×{entry.height} px\n"
-                f"{created}\n"
-                f"{entry.source}"
-            )
-        )
+        self.preview_meta.setText(f"{entry.width}×{entry.height} px\n{created}\n{entry.source}")
 
-    def _select_entry_by_id(self, entry_id: str) -> None:
-        for entry in self.store.list_entries():
-            if entry.id == entry_id:
-                self._select_entry(entry)
-                return
+    def _apply_preview_pixmap(self) -> None:
+        if self._preview_pixmap is None or self._preview_pixmap.isNull():
+            return
+        target = self.preview_label.size()
+        if target.width() < 8 or target.height() < 8:
+            return
+        scaled = self._preview_pixmap.scaled(
+            target,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self.preview_label.setPixmap(scaled)
 
     def _copy_entry(self, entry: HistoryEntry) -> None:
         try:
             image = self.store.load_image(entry)
             copy_image_to_clipboard(image)
-            self._set_status(
-                f"クリップボードへコピーしました: {entry.width}×{entry.height} px"
+            self._set_banner(
+                f"クリップボードへコピーしました: {entry.width}×{entry.height} px",
+                "ok",
             )
-            self._select_entry(entry)
         except OSError as error:
-            messagebox.showerror("クリップボード", str(error))
+            self._set_banner(str(error), "error")
 
     def _on_copy_selected(self) -> None:
-        if not self._selected_id:
-            messagebox.showinfo("クリップボード", "履歴から画像を選択してください。")
+        if not self._selected_id or self._selected_id not in self._entries:
+            self._set_banner("履歴から画像を選択してください。", "info")
             return
-        for entry in self.store.list_entries():
-            if entry.id == self._selected_id:
-                self._copy_entry(entry)
-                return
-
-    def run(self) -> int:
-        self.root.mainloop()
-        return 0
+        self._copy_entry(self._entries[self._selected_id])
 
 
 def run_gui(hotkey: str | None = None) -> int:
     key = hotkey or load_hotkey("ctrl+alt+shift+c")
-    app = VtvClipApp(key)
-    return app.run()
+    set_dpi_aware()
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setStyleSheet(STYLE)
+    window = VtvClipApp(key)
+    window.show()
+    return app.exec()

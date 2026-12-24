@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
 python -m pip install -r requirements.txt
-python -m PyInstaller --noconfirm --clean --onefile --windowed --name VtvImageClip clip_image.py
+python -m PyInstaller --noconfirm --clean --onefile --windowed --name VtvImageClip --hidden-import PySide6.QtCore --hidden-import PySide6.QtGui --hidden-import PySide6.QtWidgets clip_image.py
 
 $out = Join-Path $PSScriptRoot "release\vtv-image-clip"
 if (Test-Path $out) {
