@@ -10,6 +10,8 @@ from ctypes import wintypes
 
 from PIL import Image, ImageGrab
 
+from vtv_clip.window_overlap import overlapping_window_hwnds
+
 
 def set_dpi_aware() -> None:
     try:
@@ -115,16 +117,7 @@ def capture_screen() -> Image.Image:
         return ImageGrab.grab(all_screens=True)
 
     hwnd, _title, left, top, right, bottom = vtv
-    view_width = right - left
-    view_height = bottom - top
-    overlaps = []
-    for other_hwnd, title, ole, oto, ori, obo in windows:
-        if other_hwnd == hwnd or title in ("Program Manager",):
-            continue
-        if ori - ole > view_width * 0.9 and obo - oto > view_height * 0.9:
-            continue
-        if ole < right and ori > left and oto < bottom and obo > top:
-            overlaps.append(other_hwnd)
+    overlaps = overlapping_window_hwnds(hwnd, left, top, right, bottom, windows)
 
     user32 = ctypes.windll.user32
     user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]

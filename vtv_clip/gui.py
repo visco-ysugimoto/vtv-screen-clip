@@ -17,10 +17,12 @@ from vtv_clip.platform_services import (
     copy_image_to_clipboard,
     set_dpi_aware,
 )
+from vtv_clip.thumbnails import make_thumbnail
 from vtv_clip.workflow import clip_from_image, iter_folder_images, run_screen_clip_with_feedback
 
 
 THUMB_SIZE = (160, 120)
+PREVIEW_MAX = (480, 360)
 
 
 class VtvClipApp:
@@ -29,6 +31,7 @@ class VtvClipApp:
         self.hotkey = hotkey
         self.store = HistoryStore()
         self._thumb_refs: list[ImageTk.PhotoImage] = []
+        self._thumb_cache: dict[str, ImageTk.PhotoImage] = {}
         self._selected_id: str | None = None
         self._screen_clip_busy = False
 
@@ -134,7 +137,12 @@ class VtvClipApp:
             try:
                 result = run_screen_clip_with_feedback(self.store)
                 msg = f"切り抜きました: {result.image.size[0]} x {result.image.size[1]} px（クリップボード）"
-                self.root.after(0, lambda: self._after_clip_success(msg))
+                entry = result.entry
+                image = result.image
+                self.root.after(
+                    0,
+                    lambda m=msg, ent=entry, im=image: self._after_clip_success(m, ent, im),
+                )
             except LookupError as error:
                 message = str(error)
                 self.root.after(0, lambda message=message: self._after_clip_fail(message))
@@ -146,9 +154,18 @@ class VtvClipApp:
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _after_clip_success(self, message: str) -> None:
+    def _after_clip_success(
+        self,
+        message: str,
+        entry: HistoryEntry | None = None,
+        source_image: Image.Image | None = None,
+    ) -> None:
         self._set_status(message)
-        self.refresh_history()
+        if entry is not None:
+            self._prepend_history_entry(entry, source_image)
+            self.root.update_idletasks()
+        else:
+            self.refresh_history()
 
     def _after_clip_fail(self, message: str) -> None:
         self._set_status(message)
@@ -190,7 +207,7 @@ class VtvClipApp:
                 msg += f" → {save_path}"
             else:
                 msg += "（クリップボード）"
-            self._after_clip_success(msg)
+            self._after_clip_success(msg, result.entry, result.image)
         except (LookupError, OSError) as error:
             from vtv_clip.platform_services import beep
 
@@ -269,6 +286,8 @@ class VtvClipApp:
         for child in self.history_inner.winfo_children():
             child.destroy()
         self._thumb_refs.clear()
+        live_ids = {e.id for e in self.store.list_entries()}
+        self._thumb_cache = {k: v for k, v in self._thumb_cache.items() if k in live_ids}
         entries = self.store.list_entries()
         if not entries:
             ttk.Label(self.history_inner, text="まだ履歴がありません。").pack(anchor=tk.W, padx=4, pady=4)
@@ -278,18 +297,54 @@ class VtvClipApp:
         if self._selected_id:
             self._select_entry_by_id(self._selected_id)
 
-    def _add_history_row(self, entry: HistoryEntry, row: int) -> None:
+    def _prepend_history_entry(
+        self,
+        entry: HistoryEntry,
+        source_image: Image.Image | None = None,
+    ) -> None:
+        for child in list(self.history_inner.winfo_children()):
+            info = child.grid_info()
+            if not info:
+                child.destroy()
+                continue
+            child.grid(row=int(info["row"]) + 1)
+        self._add_history_row(entry, 0, source_image=source_image)
+        self._select_entry(entry, source_image=source_image)
+
+    def _thumb_photo(
+        self,
+        entry: HistoryEntry,
+        *,
+        source_image: Image.Image | None = None,
+    ) -> ImageTk.PhotoImage | None:
+        if entry.id in self._thumb_cache:
+            return self._thumb_cache[entry.id]
+        try:
+            if source_image is not None:
+                thumb_img = make_thumbnail(source_image, THUMB_SIZE)
+            else:
+                with Image.open(self.store.entry_path(entry)) as img:
+                    thumb_img = make_thumbnail(img, THUMB_SIZE)
+            photo = ImageTk.PhotoImage(thumb_img)
+        except OSError:
+            return None
+        self._thumb_cache[entry.id] = photo
+        self._thumb_refs.append(photo)
+        return photo
+
+    def _add_history_row(
+        self,
+        entry: HistoryEntry,
+        row: int,
+        *,
+        source_image: Image.Image | None = None,
+    ) -> None:
         frame = ttk.Frame(self.history_inner, padding=4)
         frame.grid(row=row, column=0, sticky=tk.EW, pady=2)
-        try:
-            with Image.open(self.store.entry_path(entry)) as img:
-                copy = img.convert("RGB")
-                copy.thumbnail(THUMB_SIZE, Image.Resampling.LANCZOS)
-                thumb = ImageTk.PhotoImage(copy)
-        except OSError:
+        thumb = self._thumb_photo(entry, source_image=source_image)
+        if thumb is None:
             ttk.Label(frame, text=entry.filename).pack(side=tk.LEFT)
             return
-        self._thumb_refs.append(thumb)
         btn = ttk.Button(
             frame,
             image=thumb,
@@ -303,14 +358,20 @@ class VtvClipApp:
             side=tk.RIGHT
         )
 
-    def _select_entry(self, entry: HistoryEntry) -> None:
+    def _select_entry(
+        self,
+        entry: HistoryEntry,
+        *,
+        source_image: Image.Image | None = None,
+    ) -> None:
         self._selected_id = entry.id
         try:
-            with Image.open(self.store.entry_path(entry)) as img:
-                copy = img.convert("RGB")
-                max_size = (480, 360)
-                copy.thumbnail(max_size, Image.Resampling.LANCZOS)
-                photo = ImageTk.PhotoImage(copy)
+            if source_image is not None:
+                preview_img = make_thumbnail(source_image, PREVIEW_MAX)
+            else:
+                with Image.open(self.store.entry_path(entry)) as img:
+                    preview_img = make_thumbnail(img, PREVIEW_MAX)
+            photo = ImageTk.PhotoImage(preview_img)
         except OSError as error:
             self.preview_label.configure(image="", text=str(error))
             return

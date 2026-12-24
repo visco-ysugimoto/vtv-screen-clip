@@ -7,15 +7,19 @@ from pathlib import Path
 from PIL import Image
 
 from vtv_clip.crop import crop_camera_image
-from vtv_clip.history import HistoryStore
+from vtv_clip.history import HistoryEntry, HistoryStore
 from vtv_clip.paths import IMAGE_EXTENSIONS
 from vtv_clip.platform_services import beep, capture_screen, copy_image_to_clipboard
 
 
 class ClipResult:
-    def __init__(self, image: Image.Image, entry_id: str | None = None) -> None:
+    def __init__(
+        self,
+        image: Image.Image,
+        entry: HistoryEntry | None = None,
+    ) -> None:
         self.image = image
-        self.entry_id = entry_id
+        self.entry = entry
 
 
 def clip_from_image(
@@ -30,13 +34,12 @@ def clip_from_image(
     cropped = crop_camera_image(image)
     if save_path:
         cropped.save(save_path)
-    entry_id = None
+    entry: HistoryEntry | None = None
     if record_history and store is not None:
         entry = store.add_cropped(cropped, source=source)
-        entry_id = entry.id
     if to_clipboard:
         copy_image_to_clipboard(cropped)
-    return ClipResult(cropped, entry_id)
+    return ClipResult(cropped, entry)
 
 
 def clip_from_screen(
