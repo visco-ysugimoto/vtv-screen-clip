@@ -10,10 +10,15 @@ from ctypes import wintypes
 
 from PIL import Image, ImageGrab
 
+from vtv_clip.capture_quality import image_mostly_blank
 from vtv_clip.window_overlap import (
     find_obscuring_top_level,
     sample_points_in_rect,
 )
+
+PW_RENDERFULLCONTENT = 0x00000002
+DIB_RGB_COLORS = 0
+BI_RGB = 0
 
 
 def set_dpi_aware() -> None:
@@ -125,22 +130,94 @@ def _owner_hwnd(user32, hwnd: int) -> int:
     return user32.GetWindow(hwnd, GW_OWNER) or 0
 
 
-def _hit_top_level_at(user32, x: int, y: int) -> int:
-    user32.WindowFromPoint.argtypes = [wintypes.POINT]
-    user32.WindowFromPoint.restype = wintypes.HWND
-    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
-    user32.GetAncestor.restype = wintypes.HWND
-    point = wintypes.POINT(x, y)
-    hwnd = user32.WindowFromPoint(point)
-    return _root_hwnd(user32, hwnd)
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
 
 
-def capture_screen() -> Image.Image:
-    vtv = _find_vtv_main_window()
-    if vtv is None:
-        return ImageGrab.grab(all_screens=True)
+class _BITMAPINFO(ctypes.Structure):
+    _fields_ = [("bmiHeader", _BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
 
-    hwnd, _title, left, top, right, bottom = vtv
+
+def _bitmap_to_image(gdi32, hdc, bitmap, width: int, height: int) -> Image.Image:
+    bmi = _BITMAPINFO()
+    ctypes.memset(ctypes.byref(bmi), 0, ctypes.sizeof(bmi))
+    bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+    bmi.bmiHeader.biWidth = width
+    bmi.bmiHeader.biHeight = -height
+    bmi.bmiHeader.biPlanes = 1
+    bmi.bmiHeader.biBitCount = 32
+    bmi.bmiHeader.biCompression = BI_RGB
+    buffer = ctypes.create_string_buffer(width * height * 4)
+    lines = gdi32.GetDIBits(hdc, bitmap, 0, height, buffer, ctypes.byref(bmi), DIB_RGB_COLORS)
+    if lines == 0:
+        raise OSError("GetDIBits failed")
+    return Image.frombuffer("RGB", (width, height), buffer, "raw", "BGRX", 0, 1)
+
+
+def _capture_hwnd_printwindow(hwnd: int) -> Image.Image | None:
+    """重なり窓に影響されず VTV  HWND の描画を取得する（PrintWindow）。"""
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+    user32.PrintWindow.restype = wintypes.BOOL
+
+    rect = wintypes.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return None
+    width = rect.right - rect.left
+    height = rect.bottom - rect.top
+    if width <= 0 or height <= 0:
+        return None
+
+    hwnd_dc = user32.GetWindowDC(hwnd)
+    if not hwnd_dc:
+        return None
+    try:
+        mem_dc = gdi32.CreateCompatibleDC(hwnd_dc)
+        if not mem_dc:
+            return None
+        try:
+            bmp = gdi32.CreateCompatibleBitmap(hwnd_dc, width, height)
+            if not bmp:
+                return None
+            old = gdi32.SelectObject(mem_dc, bmp)
+            try:
+                ok = user32.PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT)
+                if not ok:
+                    ok = user32.PrintWindow(hwnd, mem_dc, 0)
+                if not ok:
+                    return None
+                return _bitmap_to_image(gdi32, mem_dc, bmp, width, height)
+            finally:
+                gdi32.SelectObject(mem_dc, old)
+                gdi32.DeleteObject(bmp)
+        finally:
+            gdi32.DeleteDC(mem_dc)
+    finally:
+        user32.ReleaseDC(hwnd, hwnd_dc)
+
+
+def _capture_vtv_by_screen_grab(
+    hwnd: int,
+    left: int,
+    top: int,
+    right: int,
+    bottom: int,
+) -> Image.Image:
+    """隠せる重なり窓だけ一時非表示にしてから bbox 撮影（フォールバック）。"""
     user32 = ctypes.windll.user32
     user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     user32.ShowWindow.restype = wintypes.BOOL
@@ -163,6 +240,7 @@ def capture_screen() -> Image.Image:
 
     hidden: list[int] = []
     hidden_set: set[int] = set()
+    blocked: set[int] = set()
     try:
         for _ in range(48):
             other = find_obscuring_top_level(
@@ -176,19 +254,45 @@ def capture_screen() -> Image.Image:
                 title_of=title_of,
                 root_of=root_of,
                 owner_of=owner_of,
-                already_hidden=hidden_set,
+                already_hidden=hidden_set | blocked,
             )
             if other is None:
                 break
             if user32.ShowWindow(other, 0):
                 hidden.append(other)
                 hidden_set.add(other)
+            else:
+                # 高整合性などで SW_HIDE できない窓（ACCESS_DENIED）はスキップ
+                blocked.add(other)
         if hidden:
             time.sleep(0.15)
         return ImageGrab.grab(bbox=(left, top, right, bottom), all_screens=True)
     finally:
         for other_hwnd in hidden:
             user32.ShowWindow(other_hwnd, 8)
+
+
+def _hit_top_level_at(user32, x: int, y: int) -> int:
+    user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    user32.WindowFromPoint.restype = wintypes.HWND
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetAncestor.restype = wintypes.HWND
+    point = wintypes.POINT(x, y)
+    hwnd = user32.WindowFromPoint(point)
+    return _root_hwnd(user32, hwnd)
+
+
+def capture_screen() -> Image.Image:
+    vtv = _find_vtv_main_window()
+    if vtv is None:
+        return ImageGrab.grab(all_screens=True)
+
+    hwnd, _title, left, top, right, bottom = vtv
+    printed = _capture_hwnd_printwindow(hwnd)
+    if printed is not None and not image_mostly_blank(printed):
+        return printed
+
+    return _capture_vtv_by_screen_grab(hwnd, left, top, right, bottom)
 
 
 def beep(success: bool) -> None:
