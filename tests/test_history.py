@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -39,6 +40,18 @@ class HistoryTests(unittest.TestCase):
             store.add_cropped(cropped, source="crop-test")
             self.assertEqual(len(store.list_entries()), 1)
             self.assertEqual(store.list_entries()[0].width, cropped.size[0])
+
+    def test_clear_removes_images_and_empties_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = HistoryStore(root)
+            store.add_cropped(Image.new("RGB", (40, 30), (0, 128, 255)), source="test")
+            store.add_cropped(Image.new("RGB", (20, 10), (255, 128, 0)), source="test")
+            self.assertEqual(len(store.list_entries()), 2)
+            store.clear()
+            self.assertEqual(store.list_entries(), [])
+            self.assertEqual(json.loads(store.index_path.read_text(encoding="utf-8")), [])
+            self.assertEqual(list(root.glob("*.png")), [])
 
 
 if __name__ == "__main__":
