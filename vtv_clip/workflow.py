@@ -1,0 +1,89 @@
+"""切り抜き処理の共通ワークフロー。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from PIL import Image
+
+from vtv_clip.crop import crop_camera_image
+from vtv_clip.history import HistoryStore
+from vtv_clip.paths import IMAGE_EXTENSIONS
+from vtv_clip.platform_services import beep, capture_screen, copy_image_to_clipboard
+
+
+class ClipResult:
+    def __init__(self, image: Image.Image, entry_id: str | None = None) -> None:
+        self.image = image
+        self.entry_id = entry_id
+
+
+def clip_from_image(
+    image: Image.Image,
+    store: HistoryStore | None,
+    *,
+    save_path: str | Path | None = None,
+    to_clipboard: bool = True,
+    source: str = "file",
+    record_history: bool = True,
+) -> ClipResult:
+    cropped = crop_camera_image(image)
+    if save_path:
+        cropped.save(save_path)
+    entry_id = None
+    if record_history and store is not None:
+        entry = store.add_cropped(cropped, source=source)
+        entry_id = entry.id
+    if to_clipboard:
+        copy_image_to_clipboard(cropped)
+    return ClipResult(cropped, entry_id)
+
+
+def clip_from_screen(
+    store: HistoryStore | None,
+    *,
+    save_path: str | Path | None = None,
+    to_clipboard: bool = True,
+    record_history: bool = True,
+) -> ClipResult:
+    image = capture_screen()
+    return clip_from_image(
+        image,
+        store,
+        save_path=save_path,
+        to_clipboard=to_clipboard,
+        source="screen",
+        record_history=record_history,
+    )
+
+
+def run_screen_clip_with_feedback(
+    store: HistoryStore | None,
+    *,
+    save_path: str | Path | None = None,
+    to_clipboard: bool = True,
+    record_history: bool = True,
+    play_sound: bool = True,
+) -> ClipResult:
+    try:
+        result = clip_from_screen(
+            store,
+            save_path=save_path,
+            to_clipboard=to_clipboard,
+            record_history=record_history,
+        )
+        if play_sound:
+            beep(True)
+        return result
+    except (LookupError, OSError) as error:
+        if play_sound:
+            beep(False)
+        raise error
+
+
+def iter_folder_images(folder: Path) -> list[Path]:
+    files = []
+    for path in sorted(folder.iterdir()):
+        if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS:
+            files.append(path)
+    return files

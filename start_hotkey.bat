@@ -6,6 +6,6 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-rem この窓を開いたままにする。閉じるとショートカットは止まります。
-python "%~dp0clip_image.py" %*
+rem 開発用: 従来どおり黒い窓でコンソール常駐（--console）
+python "%~dp0clip_image.py" --console %*
 if errorlevel 1 pause
