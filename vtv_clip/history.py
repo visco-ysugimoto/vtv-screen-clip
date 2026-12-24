@@ -52,7 +52,7 @@ class HistoryStore:
         entry_id = uuid.uuid4().hex
         filename = f"{entry_id}.png"
         path = self.root / filename
-        image.convert("RGB").save(path, "PNG")
+        image.convert("RGB").save(path, "PNG", compress_level=1)
         entry = HistoryEntry(
             id=entry_id,
             filename=filename,

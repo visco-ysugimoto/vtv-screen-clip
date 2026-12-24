@@ -14,6 +14,7 @@ from vtv_clip.history import HistoryEntry, HistoryStore
 from vtv_clip.paths import app_dir, load_hotkey
 from vtv_clip.platform_services import (
     HotkeyRegistration,
+    beep,
     copy_image_to_clipboard,
     set_dpi_aware,
 )
@@ -135,24 +136,51 @@ class VtvClipApp:
 
         def work() -> None:
             try:
-                result = run_screen_clip_with_feedback(self.store)
-                msg = f"切り抜きました: {result.image.size[0]} x {result.image.size[1]} px（クリップボード）"
+                result = run_screen_clip_with_feedback(
+                    self.store, to_clipboard=False, play_sound=False
+                )
                 entry = result.entry
                 image = result.image
+                # 一覧はクリップボード書き込みより先に出す。
+                self.root.after(
+                    0,
+                    lambda ent=entry, im=image: self._show_clip_in_history(ent, im),
+                )
+                copy_image_to_clipboard(image)
+                beep(True)
+                msg = f"切り抜きました: {image.size[0]} x {image.size[1]} px（クリップボード）"
                 self.root.after(
                     0,
                     lambda m=msg, ent=entry, im=image: self._after_clip_success(m, ent, im),
                 )
             except LookupError as error:
                 message = str(error)
+                beep(False)
                 self.root.after(0, lambda message=message: self._after_clip_fail(message))
             except OSError as error:
                 message = str(error)
+                beep(False)
                 self.root.after(0, lambda message=message: self._after_clip_fail(message))
             finally:
                 self.root.after(0, lambda: setattr(self, "_screen_clip_busy", False))
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _show_clip_in_history(
+        self,
+        entry: HistoryEntry | None,
+        source_image: Image.Image | None = None,
+    ) -> None:
+        if entry is None:
+            return
+        already_shown = any(
+            getattr(child, "_history_id", None) == entry.id
+            for child in self.history_inner.winfo_children()
+        )
+        if already_shown:
+            return
+        self._prepend_history_entry(entry, source_image)
+        self.root.update_idletasks()
 
     def _after_clip_success(
         self,
@@ -162,8 +190,7 @@ class VtvClipApp:
     ) -> None:
         self._set_status(message)
         if entry is not None:
-            self._prepend_history_entry(entry, source_image)
-            self.root.update_idletasks()
+            self._show_clip_in_history(entry, source_image)
         else:
             self.refresh_history()
 
@@ -340,6 +367,7 @@ class VtvClipApp:
         source_image: Image.Image | None = None,
     ) -> None:
         frame = ttk.Frame(self.history_inner, padding=4)
+        frame._history_id = entry.id
         frame.grid(row=row, column=0, sticky=tk.EW, pady=2)
         thumb = self._thumb_photo(entry, source_image=source_image)
         if thumb is None:

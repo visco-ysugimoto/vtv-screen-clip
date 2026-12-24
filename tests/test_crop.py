@@ -6,6 +6,8 @@ import unittest
 
 from PIL import Image
 
+from PIL import Image
+
 from vtv_clip.crop import crop_camera_image, find_camera_box
 
 
@@ -32,6 +34,18 @@ class CropTests(unittest.TestCase):
         img = _make_framed_image()
         cropped = crop_camera_image(img)
         self.assertEqual(cropped.size, (320, 220))
+
+    def test_large_screen_crop_stays_fast(self) -> None:
+        img = Image.new("RGB", (1920, 1160), (112, 112, 112))
+        inner = Image.new("RGB", (700, 600), (20, 40, 80))
+        img.paste(inner, (640, 300))
+        import time
+
+        started = time.perf_counter()
+        box = find_camera_box(img)
+        elapsed = time.perf_counter() - started
+        self.assertEqual(box, (640, 300, 1339, 899))
+        self.assertLess(elapsed, 1.0)
 
 
 if __name__ == "__main__":

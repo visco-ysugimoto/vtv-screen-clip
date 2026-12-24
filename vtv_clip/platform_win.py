@@ -403,12 +403,17 @@ def capture_screen() -> Image.Image:
 
 
 def beep(success: bool) -> None:
+    import threading
     import winsound
 
-    if success:
-        winsound.Beep(880, 70)
-    else:
-        winsound.Beep(220, 180)
+    def play() -> None:
+        if success:
+            winsound.Beep(880, 70)
+        else:
+            winsound.Beep(220, 180)
+
+    # 鳴らし終わりを待たず、履歴一覧の更新を先に進める。
+    threading.Thread(target=play, daemon=False).start()
 
 
 def parse_hotkey(text: str) -> tuple[int, int]:
